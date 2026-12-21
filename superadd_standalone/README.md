@@ -44,6 +44,11 @@ uv run python example.py --train-dir data/train/good --val-dir data/validation/g
 The test folder uses the MVTec AD layout: images in `test/good` are normal,
 other subfolders are anomalous, and masks are `<mask-dir>/<subfolder>/<stem>_mask.png`.
 `--mask-dir` is optional; without it only image-level metrics are computed.
+Images inside `--mask-dir` are skipped as test images, so the mask folder may
+lie inside the test folder.
+
+`--scale 0.625` resizes by a factor while keeping the aspect ratio of the
+training images (rounded to a multiple of 16), instead of `--image-size H W`.
 
 Outputs in `results/`:
 
@@ -53,6 +58,45 @@ Outputs in `results/`:
 - `superadd_checkpoint.pt`: memory bank and post-processor statistics
 
 Run `python example.py --help` for the backbone, image size and patch options.
+
+### MVTec AD 2 with Docker
+
+Needs Docker, an NVIDIA driver and the NVIDIA Container Toolkit. Build the
+image from this folder:
+
+```bash
+docker build -t superadd .
+```
+
+```bash
+docker run --rm --gpus all superadd python -c "import torch; print(torch.cuda.is_available())"
+```
+
+If this prints `False`, the host driver is probably older than the CUDA version
+of the PyPI `torch` wheel: add the matching PyTorch index to the `pip install`
+line of the `Dockerfile`, e.g. `--extra-index-url https://download.pytorch.org/whl/cu128`.
+
+Run one category (`can`, `fabric`, `fruit_jelly`, `rice`, `sheet_metal`, `vial`,
+`wallplugs`, `walnuts`). The dataset path is an example; use the folder that
+holds `train/`, `validation/` and `test_public/`:
+
+```bash
+docker run --rm --gpus all \
+  -v ~/datasets/mvtec_ad_2/can:/data:ro \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -v ~/results/can:/results \
+  superadd python example.py \
+    --train-dir /data/train/good --val-dir /data/validation/good \
+    --test-dir /data/test_public --mask-dir /data/test_public/ground_truth \
+    --output /results --backbone vit_small_patch16_dinov3
+```
+
+This first run uses a small backbone and 448x448 inputs to check the setup.
+For the paper's setting, drop `--backbone` (default `vit_huge_plus_patch16_dinov3`)
+and add `--scale 0.625 --patch-size 640 --patch-overlap 128`; this needs a lot of
+GPU memory. The Hugging Face cache mount keeps the downloaded weights between
+runs; if the download is refused (401/403), add `-e HF_TOKEN=<token>`.
+`test_private` and `test_private_mixed` have no masks and are not used.
 
 ### In your own code
 

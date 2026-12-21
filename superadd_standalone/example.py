@@ -5,11 +5,13 @@
 
 The test folder follows the MVTec AD layout: images in a ``good`` subfolder are
 normal, all others anomalous. Ground-truth masks (optional, ``--mask-dir``) are
-looked up as ``<mask-dir>/<subfolder>/<image stem>_mask.png``.
+looked up as ``<mask-dir>/<subfolder>/<image stem>_mask.png``. Images inside
+``--mask-dir`` are not used as test images, so the mask folder may lie inside
+the test folder (as ``test_public/ground_truth`` does in MVTec AD 2).
 
-Example:
-    python example.py --train-dir data/train/good --val-dir data/validation/good \
-        --test-dir data/test --mask-dir data/ground_truth --output results
+Example (one MVTec AD 2 category):
+    python example.py --train-dir can/train/good --val-dir can/validation/good \
+        --test-dir can/test_public --mask-dir can/test_public/ground_truth --scale 0.625 --output results
 """
 
 import argparse
@@ -57,27 +59,47 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--backbone", default="vit_huge_plus_patch16_dinov3")
     parser.add_argument("--image-size", type=int, nargs=2, default=[448, 448], metavar=("H", "W"))
+    parser.add_argument(
+        "--scale",
+        type=float,
+        help="Instead of --image-size: resize by this factor, keeping the aspect ratio of the first training "
+        "image (rounded to a multiple of the backbone patch size). The paper uses 0.625 on MVTec AD 2.",
+    )
     parser.add_argument("--patch-size", type=int, default=448)
     parser.add_argument("--patch-overlap", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
+    train_paths = list_images(args.train_dir)
+    test_paths = list_images(args.test_dir)
+    if args.mask_dir is not None:
+        mask_dir = args.mask_dir.resolve()
+        test_paths = [p for p in test_paths if not p.resolve().is_relative_to(mask_dir)]
+
     device = torch.device(args.device)
-    image_size = tuple(args.image_size)
-    transform = build_transform(image_size)
     model = SuperADDModel(
         backbone=args.backbone,
         patch_size=args.patch_size,
         patch_overlap=args.patch_overlap,
     ).to(device)
+
+    image_size = tuple(args.image_size)
+    if args.scale is not None:
+        step = model.backbone.model_patch_size
+        width, height = Image.open(train_paths[0]).size
+        image_size = tuple(max(step, round(side * args.scale / step) * step) for side in (height, width))
+    if min(image_size) < args.patch_size:
+        parser.error(f"image size {image_size} must be at least --patch-size {args.patch_size} on each side.")
+    print(f"image_size (H, W) = {image_size}")
+    transform = build_transform(image_size)
     post_processor = SuperADDPostProcessor().to(device)
     evaluator = Evaluator()
 
     with torch.no_grad():
         # 1) Training: collect features of normal images, then build the memory bank.
         model.train()
-        for _, images in batches(list_images(args.train_dir), transform, args.batch_size):
+        for _, images in batches(train_paths, transform, args.batch_size):
             model(images.to(device))
         model.subsample_embedding()
         model.eval()
@@ -97,7 +119,7 @@ def main() -> None:
         with (args.output / "scores.csv").open("w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["image", "pred_score", "pred_label", "gt_label"])
-            for paths, images in batches(list_images(args.test_dir), transform, args.batch_size):
+            for paths, images in batches(test_paths, transform, args.batch_size):
                 result = post_processor(model(images.to(device)))
                 gt_label = torch.tensor([int(p.relative_to(args.test_dir).parts[0] != "good") for p in paths])
                 gt_mask = None
