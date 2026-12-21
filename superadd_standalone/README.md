@@ -9,15 +9,22 @@ Paper: [SuperADD](https://arxiv.org/abs/2605.14808). Original code:
 
 ## Contents
 
-| File                      | Taken from (anomalib)                                                                                                                                          |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `superadd/torch_model.py` | `models/image/super_add/torch_model.py`, unchanged except for its imports                                                                                      |
-| `superadd/components.py`  | `InferenceBatch` (`data/dataclasses/torch/base.py`), `DynamicBufferMixin` (`models/components/base/dynamic_buffer.py`), `GaussianBlur2d` (`models/components/filters/blur.py`) |
-| `superadd/utils.py`       | Pre-processing of `SuperADD.configure_pre_processor` and the threshold rule of `SuperADDPostProcessor`                                                         |
-| `example.py`              | Training, thresholding and inference loop (replaces Lightning and `Engine`)                                                                                    |
+| File                            | Taken from (anomalib)                                                                                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `superadd/torch_model.py`       | `models/image/super_add/torch_model.py`, unchanged except for its imports                                                                                                      |
+| `superadd/components.py`        | `InferenceBatch` (`data/dataclasses/torch/base.py`), `DynamicBufferMixin` (`models/components/base/dynamic_buffer.py`), `GaussianBlur2d` (`models/components/filters/blur.py`) |
+| `superadd/post_processor.py`    | `models/image/super_add/post_processor.py` plus the normalization of `post_processing/post_processor.py`, without the Lightning hooks                                          |
+| `superadd/metrics.py`           | The default evaluator: `AUROC` (`metrics/auroc.py`) and `F1Score` (torchmetrics `BinaryF1Score`), image and pixel level                                                        |
+| `superadd/visualization/`       | `visualization/image/functional.py` (unchanged) and `item_visualizer.py` (imports changed), with the `ImageVisualizer` defaults                                                |
+| `superadd/utils.py`             | Pre-processing of `SuperADD.configure_pre_processor`                                                                                                                           |
+| `example.py`                    | The training, calibration, test loop that Lightning and `Engine` run                                                                                                           |
 
-Given the same backbone weights and seed, `SuperADDModel` here gives exactly
-the same memory bank, scores and anomaly maps as anomalib's.
+With the same backbone weights and seed, these give exactly the same results
+as anomalib: memory bank, raw and normalized scores and anomaly maps,
+thresholds, labels and masks, metric values and visualization images.
+
+Not included: ONNX/OpenVINO export, the `anomalib` CLI, other metrics and
+anomalib's dataset classes.
 
 ## Setup
 
@@ -31,12 +38,19 @@ use.
 ## Usage
 
 ```bash
-uv run python example.py --train-dir data/train/good --val-dir data/validation/good --test-dir data/test --output results
+uv run python example.py --train-dir data/train/good --val-dir data/validation/good --test-dir data/test --mask-dir data/ground_truth --output results
 ```
 
-This writes `results/scores.csv` (image score and label), `results/masks/*.png`
-(binary anomaly masks) and `results/superadd_checkpoint.pt` (memory bank and
-thresholds).
+The test folder uses the MVTec AD layout: images in `test/good` are normal,
+other subfolders are anomalous, and masks are `<mask-dir>/<subfolder>/<stem>_mask.png`.
+`--mask-dir` is optional; without it only image-level metrics are computed.
+
+Outputs in `results/`:
+
+- `scores.csv`: normalized score (`0`-`1`, threshold `0.5`), predicted and true label per image
+- `images/`: visualizations (image, ground-truth mask, anomaly heatmap, predicted mask contour)
+- `metrics.json`: `image_AUROC`, `image_F1Score`, `pixel_AUROC`, `pixel_F1Score`
+- `superadd_checkpoint.pt`: memory bank and post-processor statistics
 
 Run `python example.py --help` for the backbone, image size and patch options.
 
@@ -44,39 +58,44 @@ Run `python example.py --help` for the backbone, image size and patch options.
 
 ```python
 import torch
-from superadd import SuperADDModel, build_transform, percentile_threshold
+from superadd import Evaluator, SuperADDModel, SuperADDPostProcessor, build_transform, visualize_prediction
 
 model = SuperADDModel(backbone="vit_huge_plus_patch16_dinov3").cuda()
+post_processor = SuperADDPostProcessor().cuda()
 transform = build_transform((448, 448))  # PIL image -> normalized tensor
 
 with torch.no_grad():
     model.train()
-    for images in train_batches:          # normal images only, (B, 3, H, W)
-        model(images.cuda())              # collects features
-    model.subsample_embedding()           # builds the memory bank (only once)
-
+    for images in train_batches:                    # normal images, (B, 3, H, W)
+        model(images.cuda())                        # collects features
+    model.subsample_embedding()                     # builds the memory bank (only once)
     model.eval()
-    out = model(test_images.cuda())       # InferenceBatch
-    out.pred_score                        # (B,)       image score
-    out.anomaly_map                       # (B, H, W)  pixel scores
+
+    for images in validation_batches:               # normal images
+        post_processor.update(model(images.cuda()))
+    post_processor.compute()                        # thresholds + min/max
+
+    result = post_processor(model(test_images.cuda()))
+    result.pred_score, result.pred_label            # (B,)      in [0, 1], bool
+    result.anomaly_map, result.pred_mask            # (B, H, W) in [0, 1], bool
+
+image = visualize_prediction("test.png", result.anomaly_map[0], result.pred_mask[0])
+
+evaluator = Evaluator()
+evaluator.update(result, gt_label, gt_mask)         # gt_mask optional, (B, H, W)
+evaluator.compute()                                 # {"image_AUROC": ..., ...}
 ```
 
-To reload a saved memory bank into a new model:
+To reload a checkpoint written by `example.py`:
 
 ```python
 ckpt = torch.load("results/superadd_checkpoint.pt")
 model = SuperADDModel(backbone="vit_huge_plus_patch16_dinov3")
-model.load_state_dict({"memory_bank": ckpt["memory_bank"]}, strict=False)
+model.load_state_dict(ckpt["model"], strict=False)  # memory bank only
 model.eval()
+post_processor = SuperADDPostProcessor()
+post_processor.load_state_dict(ckpt["post_processor"])
 ```
-
-## Differences from anomalib
-
-- **Thresholds:** raw scores are compared with the thresholds directly.
-  anomalib also min-max normalizes scores to `[0, 1]` (threshold at 0.5), so
-  the labels are the same but the score values differ.
-- **Not included:** metrics (AUROC, F1, etc.), visualization, ONNX/OpenVINO
-  export and the `anomalib train` CLI.
 
 ## Notes (from the anomalib README)
 

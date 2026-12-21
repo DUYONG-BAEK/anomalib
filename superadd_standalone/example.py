@@ -1,23 +1,28 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Train SuperADD on a folder of normal images and run it on test images.
+"""Train SuperADD on normal images, then predict, visualize and evaluate test images.
+
+The test folder follows the MVTec AD layout: images in a ``good`` subfolder are
+normal, all others anomalous. Ground-truth masks (optional, ``--mask-dir``) are
+looked up as ``<mask-dir>/<subfolder>/<image stem>_mask.png``.
 
 Example:
     python example.py --train-dir data/train/good --val-dir data/validation/good \
-        --test-dir data/test --output results
+        --test-dir data/test --mask-dir data/ground_truth --output results
 """
 
 import argparse
 import csv
+import json
 from pathlib import Path
 
 import torch
 from PIL import Image
-from superadd import SuperADDModel, build_transform, percentile_threshold
+from superadd import Evaluator, SuperADDModel, SuperADDPostProcessor, build_transform, visualize_prediction
+from torchvision.transforms import v2
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
-PIXEL_SAMPLES_PER_BATCH = 100_000  # same as SuperADDPostProcessor.samples_per_batch
 
 
 def list_images(folder: Path) -> list[Path]:
@@ -32,12 +37,23 @@ def batches(paths: list[Path], transform, batch_size: int):  # noqa: ANN001, ANN
         yield chunk, torch.stack([transform(Image.open(p).convert("RGB")) for p in chunk])
 
 
+def load_gt_mask(path: Path, test_dir: Path, mask_dir: Path, size: tuple[int, int]) -> torch.Tensor:
+    """Load the ground-truth mask of ``path`` resized to ``size``; all zeros for normal images."""
+    relative = path.relative_to(test_dir)
+    if relative.parts[0] == "good":
+        return torch.zeros(size, dtype=torch.int)
+    mask = Image.open(mask_dir / relative.parent / f"{path.stem}_mask.png").convert("L")
+    mask = v2.functional.resize(v2.functional.to_image(mask), list(size), interpolation=v2.InterpolationMode.NEAREST)
+    return (mask[0] > 0).int()
+
+
 def main() -> None:
-    """Train, calibrate thresholds, predict and save the results."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    """Train, calibrate, predict, visualize, evaluate and save the results."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--train-dir", type=Path, required=True, help="Normal (good) training images.")
-    parser.add_argument("--val-dir", type=Path, help="Normal validation images for the threshold. Defaults to train.")
-    parser.add_argument("--test-dir", type=Path, required=True, help="Images to score.")
+    parser.add_argument("--val-dir", type=Path, help="Normal validation images for calibration. Defaults to train.")
+    parser.add_argument("--test-dir", type=Path, required=True, help="Test images (MVTec AD layout).")
+    parser.add_argument("--mask-dir", type=Path, help="Ground-truth masks; enables pixel metrics.")
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--backbone", default="vit_huge_plus_patch16_dinov3")
     parser.add_argument("--image-size", type=int, nargs=2, default=[448, 448], metavar=("H", "W"))
@@ -48,12 +64,15 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device(args.device)
-    transform = build_transform(tuple(args.image_size))
+    image_size = tuple(args.image_size)
+    transform = build_transform(image_size)
     model = SuperADDModel(
         backbone=args.backbone,
         patch_size=args.patch_size,
         patch_overlap=args.patch_overlap,
     ).to(device)
+    post_processor = SuperADDPostProcessor().to(device)
+    evaluator = Evaluator()
 
     with torch.no_grad():
         # 1) Training: collect features of normal images, then build the memory bank.
@@ -63,41 +82,46 @@ def main() -> None:
         model.subsample_embedding()
         model.eval()
 
-        # 2) Thresholds from normal validation images (percentile * factor).
-        image_scores, pixel_scores = [], []
+        # 2) Calibration on normal validation images: thresholds and normalization statistics.
         for _, images in batches(list_images(args.val_dir or args.train_dir), transform, args.batch_size):
-            out = model(images.to(device))
-            image_scores.append(out.pred_score.cpu())
-            pixels = out.anomaly_map.flatten()
-            if pixels.numel() > PIXEL_SAMPLES_PER_BATCH:
-                pixels = pixels[torch.randint(pixels.numel(), (PIXEL_SAMPLES_PER_BATCH,), device=pixels.device)]
-            pixel_scores.append(pixels.cpu())
-        image_threshold = percentile_threshold(torch.cat(image_scores), 95.0, 1.0)
-        pixel_threshold = percentile_threshold(torch.cat(pixel_scores), 95.0, 1.421)
-        print(f"image_threshold={image_threshold:.6f} pixel_threshold={pixel_threshold:.6f}")
+            post_processor.update(model(images.to(device)))
+        post_processor.compute()
 
         args.output.mkdir(parents=True, exist_ok=True)
         torch.save(
-            {
-                "memory_bank": model.memory_bank.cpu(),
-                "image_threshold": image_threshold,
-                "pixel_threshold": pixel_threshold,
-            },
+            {"model": {"memory_bank": model.memory_bank.cpu()}, "post_processor": post_processor.state_dict()},
             args.output / "superadd_checkpoint.pt",
         )
 
-        # 3) Inference: score, label and mask each test image.
-        mask_dir = args.output / "masks"
-        mask_dir.mkdir(exist_ok=True)
+        # 3) Test: post-process, visualize and evaluate each image.
         with (args.output / "scores.csv").open("w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["image", "score", "is_anomalous"])
+            writer.writerow(["image", "pred_score", "pred_label", "gt_label"])
             for paths, images in batches(list_images(args.test_dir), transform, args.batch_size):
-                out = model(images.to(device))
-                for path, score, anomaly_map in zip(paths, out.pred_score, out.anomaly_map, strict=True):
-                    writer.writerow([str(path), f"{score.item():.6f}", bool(score > image_threshold)])
-                    mask = ((anomaly_map > pixel_threshold).to(torch.uint8) * 255).cpu().numpy()
-                    Image.fromarray(mask).save(mask_dir / f"{path.stem}.png")
+                result = post_processor(model(images.to(device)))
+                gt_label = torch.tensor([int(p.relative_to(args.test_dir).parts[0] != "good") for p in paths])
+                gt_mask = None
+                if args.mask_dir is not None:
+                    gt_mask = torch.stack([load_gt_mask(p, args.test_dir, args.mask_dir, image_size) for p in paths])
+                evaluator.update(result, gt_label, gt_mask)
+
+                for i, path in enumerate(paths):
+                    score, label = result.pred_score[i].item(), int(result.pred_label[i])
+                    writer.writerow([str(path), f"{score:.6f}", label, int(gt_label[i])])
+                    image = visualize_prediction(
+                        path,
+                        result.anomaly_map[i],
+                        result.pred_mask[i],
+                        None if gt_mask is None else gt_mask[i],
+                    )
+                    out_path = args.output / "images" / path.relative_to(args.test_dir)
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    image.save(out_path.with_suffix(".png"))
+
+    metrics = evaluator.compute()
+    (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    for name, value in metrics.items():
+        print(f"{name}: {value:.4f}")
     print(f"Saved results to {args.output}")
 
 

@@ -1,11 +1,9 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pre-processing and thresholding used by anomalib's SuperADD Lightning module.
+"""Pre-processing of anomalib's SuperADD Lightning module.
 
-- :func:`build_transform` matches ``SuperADD.configure_pre_processor``.
-- :func:`percentile_threshold` matches the threshold calculation in
-  ``SuperADDPostProcessor`` (percentile of normal validation scores * factor).
+:func:`build_transform` matches ``SuperADD.configure_pre_processor``.
 """
 
 import torch
@@ -42,22 +40,3 @@ def build_transform(
         transforms.append(v2.CenterCrop(center_crop_size))
     transforms.append(v2.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD))
     return v2.Compose(transforms)
-
-
-def percentile_threshold(scores: torch.Tensor, percentile: float = 95.0, factor: float = 1.0) -> float:
-    """Return ``percentile(scores) * factor``.
-
-    Compute it on the outputs of *normal* validation images. The original
-    SuperADD defaults are ``percentile=95, factor=1.421`` for anomaly map
-    pixels and ``percentile=95, factor=1.0`` for image scores.
-
-    Args:
-        scores: Scores of normal images (any shape; flattened). ``torch.quantile``
-            accepts at most 16M elements, so subsample pixel scores first.
-        percentile: Percentile in ``[0, 100]``.
-        factor: Multiplicative factor applied to the percentile.
-
-    Returns:
-        float: The threshold.
-    """
-    return float(torch.quantile(scores.flatten().float(), percentile / 100.0) * factor)
