@@ -1,2 +1,7 @@
-results
+# Only the code goes into the image; datasets, results and logs placed next to
+# it (e.g. mvtec_ad_2/) would otherwise be copied in as well.
+*
+!requirements.txt
+!example.py
+!superadd/
 **/__pycache__
