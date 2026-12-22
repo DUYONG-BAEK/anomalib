@@ -184,9 +184,9 @@ post_processor.load_state_dict(ckpt["post_processor"])
 
 ## Experiments (MVTec AD 2, `can`)
 
-Runs of `example.py` on one machine, without `--brightness` and `--seed`
-(added later). These are not the paper's numbers: the paper also uses
-brightness augmentation and extra post-processing (see Notes).
+Runs of `example.py` on one machine. These are not the paper's numbers: the
+paper also uses extra post-processing (see Notes), and only the last run uses
+the paper's brightness augmentation.
 
 **Setup:** NVIDIA GeForce RTX 5070 Ti 16 GB (one of two used), 30 GB RAM +
 15 GB swap, driver 620.70.06, Docker image from this folder (`python:3.12-slim`,
@@ -195,15 +195,69 @@ PyPI packages). Data: `can`, 412 training images of 2232x1024, calibration on
 
 ### Results
 
-| Backbone  | Input (H x W)            | Patch / overlap | `--fp16-features` | image AUROC | image F1 | pixel AUROC | pixel F1 |
-| --------- | ------------------------ | --------------- | ----------------- | ----------- | -------- | ----------- | -------- |
-| small     | 448 x 448                | 448 / 16        | no                | 0.539       | 0.570    | 0.657       | 0.000    |
-| small     | 640 x 1392 (scale 0.625) | 640 / 128       | no                | 0.524       | 0.525    | 0.799       | 0.002    |
-| huge_plus | 640 x 1392 (scale 0.625) | 640 / 128       | yes               | 0.487       | 0.600    | 0.740       | 0.000    |
+| Backbone  | Input (H x W)            | Patch / overlap | `--fp16-features` | Augmentation (seed)      | image AUROC | image F1 | pixel AUROC | pixel F1 |
+| --------- | ------------------------ | --------------- | ----------------- | ------------------------ | ----------- | -------- | ----------- | -------- |
+| small     | 448 x 448                | 448 / 16        | no                | none                     | 0.539       | 0.570    | 0.657       | 0.000    |
+| small     | 640 x 1392 (scale 0.625) | 640 / 128       | no                | none                     | 0.524       | 0.525    | 0.799       | 0.002    |
+| huge_plus | 640 x 1392 (scale 0.625) | 640 / 128       | yes               | none                     | 0.487       | 0.600    | 0.740       | 0.000    |
+| huge_plus | 640 x 1392 (scale 0.625) | 640 / 128       | yes               | `--brightness 0.2` (`0`) | 0.526       | 0.522    | 0.715       | 0.000    |
 
 small = `vit_small_patch16_dinov3`, huge_plus = `vit_huge_plus_patch16_dinov3`.
 Higher resolution raised pixel AUROC; the huge_plus backbone did not improve on
-small here, and image AUROC stayed near 0.5 in all runs.
+small here, and image AUROC stayed near 0.5 in all runs. Runs without a seed
+vary from run to run, so differences of a few hundredths are not meaningful.
+
+### Lighting conditions
+
+All training and validation images of `can` are `regular`; `test_public` has
+six conditions with 12 good and 15 bad images each. Image AUROC per condition
+from `scores.csv` (normalized scores), huge_plus runs above:
+
+| Condition    | no augmentation | `--brightness 0.2` |
+| ------------ | --------------- | ------------------ |
+| regular      | 0.567           | 0.539              |
+| underexposed | 0.561           | 0.606              |
+| overexposed  | 0.328           | 0.556              |
+| shift_1      | 0.428           | 0.717              |
+| shift_2      | 0.500           | 0.500              |
+| shift_3      | 0.500           | 0.500              |
+
+- Brightness augmentation helped where the change is in brightness: the mean
+  normalized score of good `overexposed` images fell from 0.605 to 0.161
+  (`regular`: 0.212 and 0.168).
+- All 54 `shift_2` and `shift_3` images, good and bad, get the maximum
+  normalized score 1.0 in both runs: they are outside the training
+  distribution in a way that brightness augmentation does not cover.
+- Even within `regular`, image AUROC is only about 0.55. With 12 and 15
+  images per condition, the standard error is about 0.1.
+
+### Per-layer diagnosis
+
+Distance maps of each layer from the memory bank of the `--brightness 0.2`
+run, with raw (not normalized) scores; pixel AUROC on maps downscaled by 4:
+
+| Layer | Mean, good pixels | Mean, defect pixels | Defect / good | Share of the averaged map |
+| ----- | ----------------- | ------------------- | ------------- | ------------------------- |
+| 7     | 0.0198            | 0.0327              | 1.654         | 1.3%                      |
+| 15    | 0.0796            | 0.1238              | 1.556         | 5.3%                      |
+| 23    | 0.2007            | 0.3055              | 1.522         | 13.3%                     |
+| 31    | 1.2038            | 1.4550              | 1.209         | 80.0%                     |
+
+| Map                                                     | image AUROC | pixel AUROC | image AUROC, `regular` only |
+| ------------------------------------------------------- | ----------- | ----------- | --------------------------- |
+| Layer 7 only                                            | 0.534       | 0.835       | 0.556                       |
+| Layer 31 only                                           | 0.528       | 0.676       | 0.539                       |
+| Mean of all layers (anomalib, this code)                | 0.522       | 0.715       | 0.522                       |
+| Mean of layers 7, 15, 23                                | 0.558       | 0.802       | 0.628                       |
+| Mean of all layers, each divided by its validation mean | 0.526       | 0.804       | 0.561                       |
+
+- Layer 31 has the largest distances, so it makes up 80% of the averaged map,
+  but it separates defects worst. Balancing the layers raises pixel AUROC from
+  0.715 to about 0.80.
+- No layer combination lifts image AUROC clearly above 0.5, also within
+  `regular`: the low image AUROC is not caused by the layer averaging.
+- The code keeps anomalib's averaging. Choosing layers on `test_public`
+  results would tune the method on its own test set.
 
 ### Memory during the huge_plus run
 
