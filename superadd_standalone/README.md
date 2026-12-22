@@ -36,6 +36,7 @@ framework features are left out.
 | Model, post-processing, default metrics, visualization, pre-processing                                                                | included | What SuperADD runs in anomalib                                                                                                                                            |
 | Brightness augmentation of training images (`--brightness`)                                                                           | included | anomalib's SuperADD README recommends it to replicate the paper                                                                                                           |
 | Seed (`--seed`)                                                                                                                       | included | Subsampling, pixel sampling and augmentation are random; anomalib seeds them via `seed_everything`                                                                        |
+| Model settings in the checkpoint, testing from a checkpoint without training (`--checkpoint`)                                         | included | anomalib stores the model's hyperparameters in its checkpoints and predicts from one with `Engine.predict(ckpt_path=...)`                                                 |
 | `--scale`, `--fp16-features`, skipping `--mask-dir` in the test list, `Dockerfile`                                                    | added    | Not in anomalib; off by default or only replace what anomalib's dataset classes and README do by hand                                                                     |
 | Post-processor switches (`enable_normalization`, `enable_thresholding`, `enable_threshold_matching`)                                  | left out | With normalization off, anomalib compares raw scores with the normalized threshold 0.5; threshold matching never applies to SuperADD. Use the model output for raw scores |
 | Whole model in float16 (`precision="float16"`)                                                                                        | left out | Squared feature norms overflow float16 (see Experiments)                                                                                                                  |
@@ -76,12 +77,23 @@ images are not augmented.
 `--seed 0` makes runs repeatable: without it, coreset subsampling, the pixel
 sampling of the threshold and the augmentation differ from run to run.
 
+`--checkpoint results/superadd_checkpoint.pt` skips training and calibration
+and only tests, with the memory bank, thresholds and settings (backbone,
+`--patch-size`, `--patch-overlap`, image size) of that run; `--train-dir` and
+`--val-dir` are then not needed, and these settings on the command line are
+ignored. Use another `--output` folder to keep the earlier results. Checkpoints
+written before this option was added have no settings and cannot be used.
+
+```bash
+uv run python example.py --checkpoint results/superadd_checkpoint.pt --test-dir data/test --mask-dir data/ground_truth --output results_test
+```
+
 Outputs in `results/`:
 
 - `scores.csv`: normalized score (`0`-`1`, threshold `0.5`), predicted and true label per image
 - `images/`: visualizations (image, ground-truth mask, anomaly heatmap, predicted mask contour)
 - `metrics.json`: `image_AUROC`, `image_F1Score`, `pixel_AUROC`, `pixel_F1Score`
-- `superadd_checkpoint.pt`: memory bank and post-processor statistics
+- `superadd_checkpoint.pt`: memory bank, post-processor statistics and settings (`config`: backbone, patch size and overlap, image size)
 
 Run `python example.py --help` for the backbone, image size and patch options.
 
@@ -174,12 +186,14 @@ evaluator.compute()                                 # {"image_AUROC": ..., ...}
 To reload a checkpoint written by `example.py`:
 
 ```python
-ckpt = torch.load("results/superadd_checkpoint.pt")
-model = SuperADDModel(backbone="vit_huge_plus_patch16_dinov3")
+ckpt = torch.load("results/superadd_checkpoint.pt", map_location="cpu")
+config = ckpt["config"]
+model = SuperADDModel(config["backbone"], patch_size=config["patch_size"], patch_overlap=config["patch_overlap"])
 model.load_state_dict(ckpt["model"], strict=False)  # memory bank only
 model.eval()
 post_processor = SuperADDPostProcessor()
 post_processor.load_state_dict(ckpt["post_processor"])
+transform = build_transform(tuple(config["image_size"]))
 ```
 
 ## Experiments (MVTec AD 2, `can`)

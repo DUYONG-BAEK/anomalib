@@ -49,10 +49,34 @@ def load_gt_mask(path: Path, test_dir: Path, mask_dir: Path, size: tuple[int, in
     return (mask[0] > 0).int()
 
 
+def fit(
+    model: SuperADDModel,
+    post_processor: SuperADDPostProcessor,
+    train_paths: list[Path],
+    val_paths: list[Path],
+    train_transform: v2.Compose,
+    transform: v2.Compose,
+    batch_size: int,
+    device: torch.device,
+) -> None:
+    """Build the memory bank from training images, then calibrate the post-processor on validation images."""
+    # 1) Training: collect features of normal images, then build the memory bank.
+    model.train()
+    for _, images in batches(train_paths, train_transform, batch_size):
+        model(images.to(device))
+    model.subsample_embedding()
+    model.eval()
+
+    # 2) Calibration on normal validation images: thresholds and normalization statistics.
+    for _, images in batches(val_paths, transform, batch_size):
+        post_processor.update(model(images.to(device)))
+    post_processor.compute()
+
+
 def main() -> None:
     """Train, calibrate, predict, visualize, evaluate and save the results."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--train-dir", type=Path, required=True, help="Normal (good) training images.")
+    parser.add_argument("--train-dir", type=Path, help="Normal (good) training images. Not used with --checkpoint.")
     parser.add_argument("--val-dir", type=Path, help="Normal validation images for calibration. Defaults to train.")
     parser.add_argument("--test-dir", type=Path, required=True, help="Test images (MVTec AD layout).")
     parser.add_argument("--mask-dir", type=Path, help="Ground-truth masks; enables pixel metrics.")
@@ -82,11 +106,25 @@ def main() -> None:
         "SuperADD README recommends (paper: 0.2). Validation and test images are not augmented.",
     )
     parser.add_argument("--seed", type=int, help="Seed for reproducible subsampling, sampling and augmentation.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="superadd_checkpoint.pt of an earlier run: skip training and calibration and only test. The backbone, "
+        "patch and image size settings stored in it replace the command-line values.",
+    )
     args = parser.parse_args()
+    checkpoint = None
+    if args.checkpoint is not None:
+        checkpoint = torch.load(args.checkpoint, map_location="cpu")
+        for key, value in checkpoint["config"].items():
+            setattr(args, key, value)
+        args.scale = None  # image_size in the checkpoint already has the scale applied
+    elif args.train_dir is None:
+        parser.error("--train-dir is required unless --checkpoint is given.")
     if args.seed is not None:
         torch.manual_seed(args.seed)
 
-    train_paths = list_images(args.train_dir)
+    train_paths = list_images(args.train_dir) if checkpoint is None else []
     test_paths = list_images(args.test_dir)
     if args.mask_dir is not None:
         mask_dir = args.mask_dir.resolve()
@@ -116,24 +154,29 @@ def main() -> None:
     post_processor = SuperADDPostProcessor().to(device)
     evaluator = Evaluator()
 
+    args.output.mkdir(parents=True, exist_ok=True)
     with torch.no_grad():
-        # 1) Training: collect features of normal images, then build the memory bank.
-        model.train()
-        for _, images in batches(train_paths, train_transform, args.batch_size):
-            model(images.to(device))
-        model.subsample_embedding()
-        model.eval()
-
-        # 2) Calibration on normal validation images: thresholds and normalization statistics.
-        for _, images in batches(list_images(args.val_dir or args.train_dir), transform, args.batch_size):
-            post_processor.update(model(images.to(device)))
-        post_processor.compute()
-
-        args.output.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {"model": {"memory_bank": model.memory_bank.cpu()}, "post_processor": post_processor.state_dict()},
-            args.output / "superadd_checkpoint.pt",
-        )
+        if checkpoint is not None:
+            model.load_state_dict(checkpoint["model"], strict=False)  # memory bank only
+            model.eval()
+            post_processor.load_state_dict(checkpoint["post_processor"])
+        else:
+            val_paths = list_images(args.val_dir or args.train_dir)
+            fit(model, post_processor, train_paths, val_paths, train_transform, transform, args.batch_size, device)
+            config = {
+                "backbone": args.backbone,
+                "patch_size": args.patch_size,
+                "patch_overlap": args.patch_overlap,
+                "image_size": list(image_size),
+            }
+            torch.save(
+                {
+                    "model": {"memory_bank": model.memory_bank.cpu()},
+                    "post_processor": post_processor.state_dict(),
+                    "config": config,
+                },
+                args.output / "superadd_checkpoint.pt",
+            )
 
         # 3) Test: post-process, visualize and evaluate each image.
         with (args.output / "scores.csv").open("w", newline="") as f:
