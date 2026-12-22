@@ -74,7 +74,17 @@ def main() -> None:
         help="Keep training features in float16 on the CPU (half the RAM; distances stay float32).",
     )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument(
+        "--brightness",
+        type=float,
+        default=0.0,
+        help="Random brightness augmentation of the training images by a factor in [1 - b, 1 + b], as anomalib's "
+        "SuperADD README recommends (paper: 0.2). Validation and test images are not augmented.",
+    )
+    parser.add_argument("--seed", type=int, help="Seed for reproducible subsampling, sampling and augmentation.")
     args = parser.parse_args()
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
 
     train_paths = list_images(args.train_dir)
     test_paths = list_images(args.test_dir)
@@ -99,13 +109,17 @@ def main() -> None:
         parser.error(f"image size {image_size} must be at least --patch-size {args.patch_size} on each side.")
     print(f"image_size (H, W) = {image_size}")
     transform = build_transform(image_size)
+    train_transform = transform
+    if args.brightness > 0:
+        brightness = (1 - args.brightness, 1 + args.brightness)
+        train_transform = build_transform(image_size, augmentations=v2.ColorJitter(brightness=brightness))
     post_processor = SuperADDPostProcessor().to(device)
     evaluator = Evaluator()
 
     with torch.no_grad():
         # 1) Training: collect features of normal images, then build the memory bank.
         model.train()
-        for _, images in batches(train_paths, transform, args.batch_size):
+        for _, images in batches(train_paths, train_transform, args.batch_size):
             model(images.to(device))
         model.subsample_embedding()
         model.eval()

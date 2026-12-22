@@ -16,15 +16,33 @@ Paper: [SuperADD](https://arxiv.org/abs/2605.14808). Original code:
 | `superadd/post_processor.py` | `models/image/super_add/post_processor.py` plus the normalization of `post_processing/post_processor.py`, without the Lightning hooks                                          |
 | `superadd/metrics.py`        | The default evaluator: `AUROC` (`metrics/auroc.py`) and `F1Score` (torchmetrics `BinaryF1Score`), image and pixel level                                                        |
 | `superadd/visualization/`    | `visualization/image/functional.py` (unchanged) and `item_visualizer.py` (imports changed), with the `ImageVisualizer` defaults                                                |
-| `superadd/utils.py`          | Pre-processing of `SuperADD.configure_pre_processor`                                                                                                                           |
+| `superadd/utils.py`          | Pre-processing of `SuperADD.configure_pre_processor`, with optional training augmentations applied where anomalib's datamodules apply them                                     |
 | `example.py`                 | The training, calibration, test loop that Lightning and `Engine` run                                                                                                           |
 
 With the same backbone weights and seed (and without `--fp16-features`),
-these give exactly the same results as anomalib: memory bank, raw and normalized scores and anomaly maps,
-thresholds, labels and masks, metric values and visualization images.
+these give exactly the same results as anomalib: pre-processed images and
+masks (also with brightness augmentation), memory bank, raw and normalized
+scores and anomaly maps, thresholds, labels and masks, metric values and
+visualization images.
 
-Not included: ONNX/OpenVINO export, the `anomalib` CLI, other metrics and
-anomalib's dataset classes.
+### Scope
+
+The goal is to use anomalib's SuperADD on its own. Included is what anomalib's
+SuperADD uses or what its documentation tells users to do; anomalib's general
+framework features are left out.
+
+| Item                                                                                                                                  | Status   | Reason                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Model, post-processing, default metrics, visualization, pre-processing                                                                | included | What SuperADD runs in anomalib                                                                                                                                            |
+| Brightness augmentation of training images (`--brightness`)                                                                           | included | anomalib's SuperADD README recommends it to replicate the paper                                                                                                           |
+| Seed (`--seed`)                                                                                                                       | included | Subsampling, pixel sampling and augmentation are random; anomalib seeds them via `seed_everything`                                                                        |
+| `--scale`, `--fp16-features`, skipping `--mask-dir` in the test list, `Dockerfile`                                                    | added    | Not in anomalib; off by default or only replace what anomalib's dataset classes and README do by hand                                                                     |
+| Post-processor switches (`enable_normalization`, `enable_thresholding`, `enable_threshold_matching`)                                  | left out | With normalization off, anomalib compares raw scores with the normalized threshold 0.5; threshold matching never applies to SuperADD. Use the model output for raw scores |
+| Whole model in float16 (`precision="float16"`)                                                                                        | left out | Squared feature norms overflow float16 (see Experiments)                                                                                                                  |
+| Other metrics (AUPRO, AUPR, PIMO, ...), logging, dataset classes, general augmentation pipeline, ONNX/OpenVINO export, `anomalib` CLI | left out | General anomalib framework, not specific to SuperADD                                                                                                                      |
+
+The model averages the per-layer distances exactly as anomalib does, including
+the domination by the last layer described in Experiments.
 
 ## Setup
 
@@ -49,6 +67,14 @@ lie inside the test folder.
 
 `--scale 0.625` resizes by a factor while keeping the aspect ratio of the
 training images (rounded to a multiple of 16), instead of `--image-size H W`.
+
+`--brightness 0.2` randomly scales the brightness of each training image by a
+factor in `[0.8, 1.2]` (the paper's setting). It is applied to the `[0, 1]`
+image before resizing, as anomalib's `train_augmentations`; validation and test
+images are not augmented.
+
+`--seed 0` makes runs repeatable: without it, coreset subsampling, the pixel
+sampling of the threshold and the augmentation differ from run to run.
 
 Outputs in `results/`:
 
@@ -93,7 +119,7 @@ docker run --rm --gpus all \
 
 This first run uses a small backbone and 448x448 inputs to check the setup.
 For the paper's setting, drop `--backbone` (default `vit_huge_plus_patch16_dinov3`)
-and add `--scale 0.625 --patch-size 640 --patch-overlap 128 --fp16-features`.
+and add `--scale 0.625 --patch-size 640 --patch-overlap 128 --brightness 0.2 --fp16-features`.
 The Hugging Face cache mount keeps the downloaded weights between runs; if the
 download is refused (401/403), add `-e HF_TOKEN=<token>`.
 `test_private` and `test_private_mixed` have no masks and are not used.
@@ -158,8 +184,9 @@ post_processor.load_state_dict(ckpt["post_processor"])
 
 ## Experiments (MVTec AD 2, `can`)
 
-Runs of `example.py` on one machine. These are not the paper's numbers: the
-paper also uses brightness augmentation and extra post-processing (see Notes).
+Runs of `example.py` on one machine, without `--brightness` and `--seed`
+(added later). These are not the paper's numbers: the paper also uses
+brightness augmentation and extra post-processing (see Notes).
 
 **Setup:** NVIDIA GeForce RTX 5070 Ti 16 GB (one of two used), 30 GB RAM +
 15 GB swap, driver 620.70.06, Docker image from this folder (`python:3.12-slim`,
