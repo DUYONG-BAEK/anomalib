@@ -36,6 +36,7 @@ framework features are left out.
 | Model, post-processing, default metrics, visualization, pre-processing                                                                | included | What SuperADD runs in anomalib                                                                                                                                            |
 | Brightness augmentation of training images (`--brightness`)                                                                           | included | anomalib's SuperADD README recommends it to replicate the paper                                                                                                           |
 | Seed (`--seed`)                                                                                                                       | included | Subsampling, pixel sampling and augmentation are random; anomalib seeds them via `seed_everything`                                                                        |
+| Model settings in the checkpoint, testing from a checkpoint without training (`--checkpoint`)                                         | included | anomalib stores the model's hyperparameters in its checkpoints and predicts from one with `Engine.predict(ckpt_path=...)`                                                 |
 | `--scale`, `--fp16-features`, skipping `--mask-dir` in the test list, `Dockerfile`                                                    | added    | Not in anomalib; off by default or only replace what anomalib's dataset classes and README do by hand                                                                     |
 | Post-processor switches (`enable_normalization`, `enable_thresholding`, `enable_threshold_matching`)                                  | left out | With normalization off, anomalib compares raw scores with the normalized threshold 0.5; threshold matching never applies to SuperADD. Use the model output for raw scores |
 | Whole model in float16 (`precision="float16"`)                                                                                        | left out | Squared feature norms overflow float16 (see Experiments)                                                                                                                  |
@@ -76,12 +77,23 @@ images are not augmented.
 `--seed 0` makes runs repeatable: without it, coreset subsampling, the pixel
 sampling of the threshold and the augmentation differ from run to run.
 
+`--checkpoint results/superadd_checkpoint.pt` skips training and calibration
+and only tests, with the memory bank, thresholds and settings (backbone,
+`--patch-size`, `--patch-overlap`, image size) of that run; `--train-dir` and
+`--val-dir` are then not needed, and these settings on the command line are
+ignored. Use another `--output` folder to keep the earlier results. Checkpoints
+written before this option was added have no settings and cannot be used.
+
+```bash
+uv run python example.py --checkpoint results/superadd_checkpoint.pt --test-dir data/test --mask-dir data/ground_truth --output results_test
+```
+
 Outputs in `results/`:
 
 - `scores.csv`: normalized score (`0`-`1`, threshold `0.5`), predicted and true label per image
 - `images/`: visualizations (image, ground-truth mask, anomaly heatmap, predicted mask contour)
 - `metrics.json`: `image_AUROC`, `image_F1Score`, `pixel_AUROC`, `pixel_F1Score`
-- `superadd_checkpoint.pt`: memory bank and post-processor statistics
+- `superadd_checkpoint.pt`: memory bank, post-processor statistics and settings (`config`: backbone, patch size and overlap, image size)
 
 Run `python example.py --help` for the backbone, image size and patch options.
 
@@ -137,7 +149,7 @@ For MVTec AD 2 `can` at `--scale 0.625` with huge_plus this gives about
 29 + 7 GB in float32, too much for a 30 GB machine, so use `--fp16-features`
 (about 15 + 4 GB). GPU memory stays around 7-8 GB and does not grow with the
 number of test images. Measurements and the reasoning behind `--fp16-features`
-are in [Experiments](#experiments-mvtec-ad-2-can).
+are in [Experiments](#experiments-mvtec-ad-2).
 
 ### In your own code
 
@@ -174,26 +186,47 @@ evaluator.compute()                                 # {"image_AUROC": ..., ...}
 To reload a checkpoint written by `example.py`:
 
 ```python
-ckpt = torch.load("results/superadd_checkpoint.pt")
-model = SuperADDModel(backbone="vit_huge_plus_patch16_dinov3")
+ckpt = torch.load("results/superadd_checkpoint.pt", map_location="cpu")
+config = ckpt["config"]
+model = SuperADDModel(config["backbone"], patch_size=config["patch_size"], patch_overlap=config["patch_overlap"])
 model.load_state_dict(ckpt["model"], strict=False)  # memory bank only
 model.eval()
 post_processor = SuperADDPostProcessor()
 post_processor.load_state_dict(ckpt["post_processor"])
+transform = build_transform(tuple(config["image_size"]))
 ```
 
-## Experiments (MVTec AD 2, `can`)
+## Experiments (MVTec AD 2)
 
 Runs of `example.py` on one machine. These are not the paper's numbers: the
-paper also uses extra post-processing (see Notes), and only the last run uses
-the paper's brightness augmentation.
+paper also uses extra post-processing (see Notes).
 
 **Setup:** NVIDIA GeForce RTX 5070 Ti 16 GB (one of two used), 30 GB RAM +
 15 GB swap, driver 620.70.06, Docker image from this folder (`python:3.12-slim`,
-PyPI packages). Data: `can`, 412 training images of 2232x1024, calibration on
+PyPI packages). Data: training on `train/good`, calibration on
 `validation/good`, evaluation on `test_public` (`good` and `bad` with masks).
 
-### Results
+### Results per category
+
+Paper setting: huge_plus backbone, `--scale 0.625 --patch-size 640
+--patch-overlap 128 --brightness 0.2 --seed 0 --fp16-features`.
+
+| Category    | Training images | Image size (W x H) | Input (H x W) | Features in RAM (estimate) | image AUROC | image F1 | pixel AUROC | pixel F1 |
+| ----------- | --------------- | ------------------ | ------------- | -------------------------- | ----------- | -------- | ----------- | -------- |
+| can         | 412             | 2232 x 1024        | 640 x 1392    | 14.7 GB                    | 0.526       | 0.522    | 0.715       | 0.000    |
+| fruit_jelly | 263             | 2100 x 1520        | 944 x 1312    | 13.0 GB                    | 0.898       | 0.750    | 0.916       | 0.419    |
+| vial        | 291             | 1400 x 1900        | 1184 x 880    | 12.1 GB                    | 0.989       | 0.966    | 0.978       | 0.479    |
+
+- With the same code and settings, `fruit_jelly` and `vial` reach image AUROC
+  0.90 and 0.99: the results near 0.5 below are specific to `can`.
+- Features in RAM: the estimate of [Memory](#memory) in float16, before
+  subsampling.
+- Testing `vial` again from its checkpoint (`--checkpoint`, no training) gave
+  the same `metrics.json`.
+
+### Results: `can`
+
+Only the last run uses the paper's brightness augmentation.
 
 | Backbone  | Input (H x W)            | Patch / overlap | `--fp16-features` | Augmentation (seed)      | image AUROC | image F1 | pixel AUROC | pixel F1 |
 | --------- | ------------------------ | --------------- | ----------------- | ------------------------ | ----------- | -------- | ----------- | -------- |
@@ -207,7 +240,7 @@ Higher resolution raised pixel AUROC; the huge_plus backbone did not improve on
 small here, and image AUROC stayed near 0.5 in all runs. Runs without a seed
 vary from run to run, so differences of a few hundredths are not meaningful.
 
-### Lighting conditions
+### Lighting conditions (`can`)
 
 All training and validation images of `can` are `regular`; `test_public` has
 six conditions with 12 good and 15 bad images each. Image AUROC per condition
@@ -231,7 +264,7 @@ from `scores.csv` (normalized scores), huge_plus runs above:
 - Even within `regular`, image AUROC is only about 0.55. With 12 and 15
   images per condition, the standard error is about 0.1.
 
-### Per-layer diagnosis
+### Per-layer diagnosis (`can`)
 
 Distance maps of each layer from the memory bank of the `--brightness 0.2`
 run, with raw (not normalized) scores; pixel AUROC on maps downscaled by 4:
@@ -259,7 +292,7 @@ run, with raw (not normalized) scores; pixel AUROC on maps downscaled by 4:
 - The code keeps anomalib's averaging. Choosing layers on `test_public`
   results would tune the method on its own test set.
 
-### Memory during the huge_plus run
+### Memory during the huge_plus run (`can`)
 
 Snapshot taken once during training, not the peak:
 
