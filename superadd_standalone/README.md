@@ -149,7 +149,7 @@ For MVTec AD 2 `can` at `--scale 0.625` with huge_plus this gives about
 29 + 7 GB in float32, too much for a 30 GB machine, so use `--fp16-features`
 (about 15 + 4 GB). GPU memory stays around 7-8 GB and does not grow with the
 number of test images. Measurements and the reasoning behind `--fp16-features`
-are in [Experiments](#experiments-mvtec-ad-2-can).
+are in [Experiments](#experiments-mvtec-ad-2).
 
 ### In your own code
 
@@ -196,18 +196,37 @@ post_processor.load_state_dict(ckpt["post_processor"])
 transform = build_transform(tuple(config["image_size"]))
 ```
 
-## Experiments (MVTec AD 2, `can`)
+## Experiments (MVTec AD 2)
 
 Runs of `example.py` on one machine. These are not the paper's numbers: the
-paper also uses extra post-processing (see Notes), and only the last run uses
-the paper's brightness augmentation.
+paper also uses extra post-processing (see Notes).
 
 **Setup:** NVIDIA GeForce RTX 5070 Ti 16 GB (one of two used), 30 GB RAM +
 15 GB swap, driver 620.70.06, Docker image from this folder (`python:3.12-slim`,
-PyPI packages). Data: `can`, 412 training images of 2232x1024, calibration on
+PyPI packages). Data: training on `train/good`, calibration on
 `validation/good`, evaluation on `test_public` (`good` and `bad` with masks).
 
-### Results
+### Results per category
+
+Paper setting: huge_plus backbone, `--scale 0.625 --patch-size 640
+--patch-overlap 128 --brightness 0.2 --seed 0 --fp16-features`.
+
+| Category    | Training images | Image size (W x H) | Input (H x W) | Features in RAM (estimate) | image AUROC | image F1 | pixel AUROC | pixel F1 |
+| ----------- | --------------- | ------------------ | ------------- | -------------------------- | ----------- | -------- | ----------- | -------- |
+| can         | 412             | 2232 x 1024        | 640 x 1392    | 14.7 GB                    | 0.526       | 0.522    | 0.715       | 0.000    |
+| fruit_jelly | 263             | 2100 x 1520        | 944 x 1312    | 13.0 GB                    | 0.898       | 0.750    | 0.916       | 0.419    |
+| vial        | 291             | 1400 x 1900        | 1184 x 880    | 12.1 GB                    | 0.989       | 0.966    | 0.978       | 0.479    |
+
+- With the same code and settings, `fruit_jelly` and `vial` reach image AUROC
+  0.90 and 0.99: the results near 0.5 below are specific to `can`.
+- Features in RAM: the estimate of [Memory](#memory) in float16, before
+  subsampling.
+- Testing `vial` again from its checkpoint (`--checkpoint`, no training) gave
+  the same `metrics.json`.
+
+### Results: `can`
+
+Only the last run uses the paper's brightness augmentation.
 
 | Backbone  | Input (H x W)            | Patch / overlap | `--fp16-features` | Augmentation (seed)      | image AUROC | image F1 | pixel AUROC | pixel F1 |
 | --------- | ------------------------ | --------------- | ----------------- | ------------------------ | ----------- | -------- | ----------- | -------- |
@@ -221,7 +240,7 @@ Higher resolution raised pixel AUROC; the huge_plus backbone did not improve on
 small here, and image AUROC stayed near 0.5 in all runs. Runs without a seed
 vary from run to run, so differences of a few hundredths are not meaningful.
 
-### Lighting conditions
+### Lighting conditions (`can`)
 
 All training and validation images of `can` are `regular`; `test_public` has
 six conditions with 12 good and 15 bad images each. Image AUROC per condition
@@ -245,7 +264,7 @@ from `scores.csv` (normalized scores), huge_plus runs above:
 - Even within `regular`, image AUROC is only about 0.55. With 12 and 15
   images per condition, the standard error is about 0.1.
 
-### Per-layer diagnosis
+### Per-layer diagnosis (`can`)
 
 Distance maps of each layer from the memory bank of the `--brightness 0.2`
 run, with raw (not normalized) scores; pixel AUROC on maps downscaled by 4:
@@ -273,7 +292,7 @@ run, with raw (not normalized) scores; pixel AUROC on maps downscaled by 4:
 - The code keeps anomalib's averaging. Choosing layers on `test_public`
   results would tune the method on its own test set.
 
-### Memory during the huge_plus run
+### Memory during the huge_plus run (`can`)
 
 Snapshot taken once during training, not the peak:
 
