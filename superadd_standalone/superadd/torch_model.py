@@ -13,8 +13,10 @@ The model stores representative patch features from normal training images and
 detects anomalies by comparing test image patches against this memory bank using
 nearest neighbor search.
 
-Copied from ``anomalib.models.image.super_add.torch_model`` with only the
-anomalib imports replaced by the local :mod:`superadd.components` module.
+Copied from ``anomalib.models.image.super_add.torch_model``. Changes: the
+anomalib imports are replaced by the local :mod:`superadd.components` module,
+and the optional ``fp16_embedding_store`` was added. With it off (default) the
+model behaves exactly like anomalib's.
 """
 
 import gc
@@ -269,6 +271,11 @@ class SuperADDModel(DynamicBufferMixin, nn.Module):
             averaged into the image-level score. Using a small quantile instead
             of the single maximum keeps the score independent of the input
             resolution (number of tokens). Defaults to ``1e-3``.
+        fp16_embedding_store (bool): Keep the training features on the CPU
+            in float16 instead of float32, halving the RAM needed before the
+            memory bank is built. Distances and the memory bank stay float32.
+            Raises an error if a feature value exceeds the float16 range.
+            Defaults to ``False``.
 
     Attributes:
         backbone (DinoV3Backbone): DINOv3 feature extractor.
@@ -291,6 +298,7 @@ class SuperADDModel(DynamicBufferMixin, nn.Module):
         subsampling_iterations: int = 100,
         gaussian_blur_sigma: float = 4.0,
         score_quantile: float = 1e-3,
+        fp16_embedding_store: bool = False,
     ) -> None:
         super().__init__()
         self.backbone_name = backbone
@@ -318,6 +326,7 @@ class SuperADDModel(DynamicBufferMixin, nn.Module):
         self.max_database_size = max_database_size
         self.subsampling_iterations = subsampling_iterations
         self.score_quantile = score_quantile
+        self.fp16_embedding_store = fp16_embedding_store
         self.blur: GaussianBlur2d | None = None
         if gaussian_blur_sigma > 0:
             kernel_size = 2 * int(4.0 * gaussian_blur_sigma + 0.5) + 1
@@ -364,7 +373,7 @@ class SuperADDModel(DynamicBufferMixin, nn.Module):
                 normalize=False,
                 knn_neighbors=100,
             )
-            embeddings = embeddings.to(device)
+            embeddings = embeddings.to(device=device, dtype=torch.float32)
             if self.memory_bank.numel() == 0:
                 self.memory_bank = torch.empty(
                     len(self.layers),
@@ -407,6 +416,11 @@ class SuperADDModel(DynamicBufferMixin, nn.Module):
                 embedding_reshaped = embedding.reshape(-1, embedding.shape[-1])
                 # Synchronous copy: subsample_embedding() reads embedding_store without a
                 # device sync, so a non_blocking copy here can leave the last batch stale/NaN.
+                if self.fp16_embedding_store:
+                    embedding_reshaped = embedding_reshaped.half()
+                    if torch.isinf(embedding_reshaped).any():
+                        msg = "A feature value exceeds the float16 range; disable fp16_embedding_store."
+                        raise ValueError(msg)
                 self.embedding_store[layer_idx].append(embedding_reshaped.to("cpu"))
 
             return embedding_reshaped  # Return the embedding for the training step (not used for loss computation)
@@ -472,7 +486,7 @@ class SuperADDModel(DynamicBufferMixin, nn.Module):
             torch.Tensor: Boolean keep-mask of shape ``(n,)`` on the CPU.
         """
         device = self._compute_device()
-        x = x.to(device)
+        x = x.to(device=device, dtype=torch.float32)
         knn_neighbors = min(knn_neighbors, len(x))  # subsets can be smaller than the neighbor count
         dists, _ = self.nearest_neighbors(x, x, knn_neighbors=knn_neighbors, normalize=normalize)
         # Start with a small distance and increase until we have fewer than the target number of samples

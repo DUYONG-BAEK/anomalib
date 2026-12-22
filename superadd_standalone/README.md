@@ -11,7 +11,7 @@ Paper: [SuperADD](https://arxiv.org/abs/2605.14808). Original code:
 
 | File                            | Taken from (anomalib)                                                                                                                                                          |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `superadd/torch_model.py`       | `models/image/super_add/torch_model.py`, unchanged except for its imports                                                                                                      |
+| `superadd/torch_model.py`       | `models/image/super_add/torch_model.py`, unchanged except for its imports and the optional `fp16_embedding_store`                                                                                                      |
 | `superadd/components.py`        | `InferenceBatch` (`data/dataclasses/torch/base.py`), `DynamicBufferMixin` (`models/components/base/dynamic_buffer.py`), `GaussianBlur2d` (`models/components/filters/blur.py`) |
 | `superadd/post_processor.py`    | `models/image/super_add/post_processor.py` plus the normalization of `post_processing/post_processor.py`, without the Lightning hooks                                          |
 | `superadd/metrics.py`           | The default evaluator: `AUROC` (`metrics/auroc.py`) and `F1Score` (torchmetrics `BinaryF1Score`), image and pixel level                                                        |
@@ -19,8 +19,8 @@ Paper: [SuperADD](https://arxiv.org/abs/2605.14808). Original code:
 | `superadd/utils.py`             | Pre-processing of `SuperADD.configure_pre_processor`                                                                                                                           |
 | `example.py`                    | The training, calibration, test loop that Lightning and `Engine` run                                                                                                           |
 
-With the same backbone weights and seed, these give exactly the same results
-as anomalib: memory bank, raw and normalized scores and anomaly maps,
+With the same backbone weights and seed (and without `--fp16-features`),
+these give exactly the same results as anomalib: memory bank, raw and normalized scores and anomaly maps,
 thresholds, labels and masks, metric values and visualization images.
 
 Not included: ONNX/OpenVINO export, the `anomalib` CLI, other metrics and
@@ -93,10 +93,33 @@ docker run --rm --gpus all \
 
 This first run uses a small backbone and 448x448 inputs to check the setup.
 For the paper's setting, drop `--backbone` (default `vit_huge_plus_patch16_dinov3`)
-and add `--scale 0.625 --patch-size 640 --patch-overlap 128`; this needs a lot of
-GPU memory. The Hugging Face cache mount keeps the downloaded weights between
+and add `--scale 0.625 --patch-size 640 --patch-overlap 128 --fp16-features`. The Hugging Face cache mount keeps the downloaded weights between
 runs; if the download is refused (401/403), add `-e HF_TOKEN=<token>`.
 `test_private` and `test_private_mixed` have no masks and are not used.
+
+#### Memory
+
+The CPU RAM needed while building the memory bank is the limit: all training
+features are kept until they are subsampled. Roughly
+`train images x tokens per image x 4 layers x feature dim x 4 bytes`
+(2 bytes with `--fp16-features`), plus one layer's worth while subsampling.
+Tokens per image = (H / 16) x (W / 16); feature dim = 384 (small), 768 (base),
+1024 (large), 1280 (huge_plus).
+
+Example, MVTec AD 2 `can` (412 training images, 2232x1024 scaled by 0.625 to
+1392x640, 3480 tokens) with huge_plus: about 29 GB + 7 GB in float32, about
+15 GB + 4 GB with `--fp16-features`.
+
+`--fp16-features` only changes how the features are stored; distances and the
+memory bank stay float32. On 20 `can` training images with huge_plus it changed
+anomaly maps by at most 3e-4 of their range and image scores by under 1e-4.
+The largest feature value measured there was about 13,000 (layer 31), well
+inside the float16 range (65,504); larger values raise an error.
+
+Inference needs about 7-8 GB of GPU memory with huge_plus (weights 3.4 GB,
+memory bank 2 GB), independent of the number of test images. Running the whole
+model in float16 is not supported: squared feature norms reach about 2.5e8 in
+the last layer, which overflows float16 in the distance computation.
 
 ### In your own code
 

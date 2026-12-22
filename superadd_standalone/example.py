@@ -68,6 +68,11 @@ def main() -> None:
     parser.add_argument("--patch-size", type=int, default=448)
     parser.add_argument("--patch-overlap", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument(
+        "--fp16-features",
+        action="store_true",
+        help="Keep training features in float16 on the CPU (half the RAM; distances stay float32).",
+    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -82,6 +87,7 @@ def main() -> None:
         backbone=args.backbone,
         patch_size=args.patch_size,
         patch_overlap=args.patch_overlap,
+        fp16_embedding_store=args.fp16_features,
     ).to(device)
 
     image_size = tuple(args.image_size)
